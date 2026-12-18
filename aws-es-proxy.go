@@ -2,12 +2,15 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
-	"io/ioutil"
 	"log"
 	"net/http"
 	"net/http/cookiejar"
@@ -20,16 +23,19 @@ import (
 	"strings"
 	"time"
 
-	"github.com/aws/aws-sdk-go/aws"
-	"github.com/aws/aws-sdk-go/aws/credentials"
-	"github.com/aws/aws-sdk-go/aws/credentials/stscreds"
-	"github.com/aws/aws-sdk-go/aws/endpoints"
-	"github.com/aws/aws-sdk-go/aws/session"
-	v4 "github.com/aws/aws-sdk-go/aws/signer/v4"
+	"github.com/aws/aws-sdk-go-v2/aws"
+	v4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
+	"github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/credentials/stscreds"
+	"github.com/aws/aws-sdk-go-v2/service/sts"
 	"github.com/sirupsen/logrus"
-	"go.mongodb.org/mongo-driver/bson/primitive"
 	"golang.org/x/net/publicsuffix"
 )
+
+// awsEndpoint matches <domain>.<region>.<es|aoss>.<partition DNS suffix>
+// and captures the region and service used for SigV4 signing.
+var awsEndpoint = regexp.MustCompile(`^[^.]+\.([a-z]+(?:-[a-z]+)+-[0-9]+)\.(es|aoss)\.` +
+	`(?:amazonaws\.com|amazonaws\.com\.cn|amazonaws\.eu|c2s\.ic\.gov|sc2s\.sgov\.gov|cloud\.adc-e\.uk|csp\.hci\.ic\.gov)$`)
 
 func logger(debug bool) {
 
@@ -82,7 +88,7 @@ type proxy struct {
 	nosignreq       bool
 	fileRequest     *os.File
 	fileResponse    *os.File
-	credentials     *credentials.Credentials
+	credentials     aws.CredentialsProvider
 	httpClient      *http.Client
 	auth            bool
 	username        string
@@ -127,9 +133,8 @@ func newProxy(args ...interface{}) *proxy {
 
 func (p *proxy) parseEndpoint() error {
 	var (
-		link          *url.URL
-		err           error
-		isAWSEndpoint bool
+		link *url.URL
+		err  error
 	)
 
 	if link, err = url.Parse(p.endpoint); err != nil {
@@ -160,34 +165,9 @@ func (p *proxy) parseEndpoint() error {
 
 	// AWS SignV4 enabled, extract required parts for signing process
 	if !p.nosignreq {
-
-		split := strings.SplitAfterN(link.Hostname(), ".", 2)
-
-		if len(split) < 2 {
-			logrus.Debugln("Endpoint split is less than 2")
-		}
-
-		awsEndpoints := []string{}
-		for _, partition := range endpoints.DefaultPartitions() {
-			for region := range partition.Regions() {
-				awsEndpoints = append(awsEndpoints, fmt.Sprintf("%s.es.%s", region, partition.DNSSuffix()))
-				awsEndpoints = append(awsEndpoints, fmt.Sprintf("%s.aoss.%s", region, partition.DNSSuffix()))
-			}
-		}
-
-		isAWSEndpoint = false
-		for _, v := range awsEndpoints {
-			if split[1] == v {
-				logrus.Debugln("Provided endpoint is a valid AWS Elasticsearch endpoint")
-				isAWSEndpoint = true
-				break
-			}
-		}
-
-		if isAWSEndpoint {
-			// Extract region and service from link. This should be save now
-			parts := strings.Split(link.Host, ".")
-			p.region, p.service = parts[1], parts[2]
+		if m := awsEndpoint.FindStringSubmatch(link.Hostname()); m != nil {
+			logrus.Debugln("Provided endpoint is a valid AWS Elasticsearch endpoint")
+			p.region, p.service = m[1], m[2]
 			logrus.Debugln("AWS Region", p.region)
 		}
 	}
@@ -195,43 +175,56 @@ func (p *proxy) parseEndpoint() error {
 	return nil
 }
 
-func (p *proxy) getSigner() *v4.Signer {
+func (p *proxy) getCredentials(ctx context.Context) (aws.CredentialsProvider, error) {
 	// Refresh credentials after expiration. Required for STS
 	if p.credentials == nil {
-		sess, err := session.NewSession(
-			&aws.Config{
-				Region:                        aws.String(p.region),
-				CredentialsChainVerboseErrors: aws.Bool(true),
-			},
-		)
+		cfg, err := config.LoadDefaultConfig(ctx, config.WithRegion(p.region))
 		if err != nil {
-			logrus.Debugln(err)
+			return nil, err
 		}
 
 		awsRoleARN := os.Getenv("AWS_ROLE_ARN")
 		awsWebIdentityTokenFile := os.Getenv("AWS_WEB_IDENTITY_TOKEN_FILE")
 
-		var creds *credentials.Credentials
+		var creds aws.CredentialsProvider
 		if awsRoleARN != "" && awsWebIdentityTokenFile != "" {
 			logrus.Infof("Using web identity credentials with role %s", awsRoleARN)
-			creds = stscreds.NewWebIdentityCredentials(sess, awsRoleARN, "", awsWebIdentityTokenFile)
+			creds = aws.NewCredentialsCache(stscreds.NewWebIdentityRoleProvider(
+				sts.NewFromConfig(cfg), awsRoleARN, stscreds.IdentityTokenFile(awsWebIdentityTokenFile)))
 		} else if p.assumeRole != "" {
 			logrus.Infof("Assuming credentials from %s", p.assumeRole)
-			creds = stscreds.NewCredentials(sess, p.assumeRole, func(provider *stscreds.AssumeRoleProvider) {
-				provider.Duration = 17 * time.Minute
-				provider.ExpiryWindow = 13 * time.Minute
-				provider.MaxJitterFrac = 0.1
-			})
+			creds = aws.NewCredentialsCache(
+				stscreds.NewAssumeRoleProvider(sts.NewFromConfig(cfg), p.assumeRole, func(o *stscreds.AssumeRoleOptions) {
+					o.Duration = 17 * time.Minute
+				}),
+				func(o *aws.CredentialsCacheOptions) {
+					o.ExpiryWindow = 13 * time.Minute
+					o.ExpiryWindowJitterFrac = 0.1
+				},
+			)
 		} else {
 			logrus.Infoln("Using default credentials")
-			creds = sess.Config.Credentials
+			creds = cfg.Credentials
 		}
 
 		p.credentials = creds
 		logrus.Infoln("Generated fresh AWS Credentials object")
 	}
 
-	return v4.NewSigner(p.credentials)
+	return p.credentials, nil
+}
+
+func (p *proxy) sign(ctx context.Context, req *http.Request) error {
+	provider, err := p.getCredentials(ctx)
+	if err != nil {
+		return err
+	}
+	creds, err := provider.Retrieve(ctx)
+	if err != nil {
+		return err
+	}
+	payloadHash := sha256.Sum256(replaceBody(req))
+	return v4.NewSigner().SignHTTP(ctx, creds, req, hex.EncodeToString(payloadHash[:]), p.service, p.region, time.Now())
 }
 
 func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -282,13 +275,9 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// Make signV4 optional
 	if !p.nosignreq {
-		// Start AWS session from ENV, Shared Creds or EC2Role
-		signer := p.getSigner()
-
-		// Sign the request with AWSv4
-		payload := bytes.NewReader(replaceBody(req))
-		_, err := signer.Sign(req, payload, p.service, p.region, time.Now())
-		if err != nil {
+		// Sign the request with AWSv4, using credentials from ENV, shared config,
+		// web identity, the ECS container role or the EC2 role
+		if err := p.sign(r.Context(), req); err != nil {
 			p.credentials = nil
 			logrus.Errorln("Failed to sign", err)
 			http.Error(w, "Failed to sign", http.StatusForbidden)
@@ -383,7 +372,7 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	if p.logtofile {
 
-		requestID := primitive.NewObjectID().Hex()
+		requestID := newRequestID()
 
 		reqStruct := &requestStruct{
 			Requestid:  requestID,
@@ -443,13 +432,21 @@ func addHeaders(src, dest http.Header) {
 	}
 }
 
+// newRequestID returns 12 random bytes as 24 hex characters, the same shape
+// as the BSON ObjectID it replaces.
+func newRequestID() string {
+	b := make([]byte, 12)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
 // Signer.Sign requires a "seekable" body to sum body's sha256
 func replaceBody(req *http.Request) []byte {
 	if req.Body == nil {
 		return []byte{}
 	}
-	payload, _ := ioutil.ReadAll(req.Body)
-	req.Body = ioutil.NopCloser(bytes.NewReader(payload))
+	payload, _ := io.ReadAll(req.Body)
+	req.Body = io.NopCloser(bytes.NewReader(payload))
 	return payload
 }
 
@@ -558,13 +555,13 @@ func main() {
 
 	if p.logtofile {
 
-		requestFname := fmt.Sprintf("request-%s.log", primitive.NewObjectID().Hex())
+		requestFname := fmt.Sprintf("request-%s.log", newRequestID())
 		if fileRequest, err = os.Create(requestFname); err != nil {
 			log.Fatalln(err.Error())
 		}
 		defer fileRequest.Close()
 
-		responseFname := fmt.Sprintf("response-%s.log", primitive.NewObjectID().Hex())
+		responseFname := fmt.Sprintf("response-%s.log", newRequestID())
 		if fileResponse, err = os.Create(responseFname); err != nil {
 			log.Fatalln(err.Error())
 		}
